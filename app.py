@@ -266,20 +266,17 @@ def admin_ids():
 
 
 def K(*rows):
-    """Build an inline keyboard with alternating blue and default buttons."""
+    """Build an inline keyboard; every button uses Telegram's blue (primary) style."""
     kb = types.InlineKeyboardMarkup()
-    index = 0
     for r in rows:
         buttons = []
         for t, d in r:
-            # Telegram supports primary (blue); omitting style keeps its default look.
-            style = {"style": "primary"} if index % 2 == 0 else {}
+            style = {"style": "primary"}
             if d.startswith(("http", "tg:")):
                 btn = types.InlineKeyboardButton(t, url=d, **style)
             else:
                 btn = types.InlineKeyboardButton(t, callback_data=d, **style)
             buttons.append(btn)
-            index += 1
         if buttons:
             kb.row(*buttons)
     return kb
