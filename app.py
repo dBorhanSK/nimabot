@@ -29,6 +29,7 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=False)
 app = Flask(__name__)
 STATE, UC, SC, JOINED = {}, {}, {}, {}
 CH_CACHE = [None, 0]
+DISC_CACHE = {}
 _NS = object()
 
 # ═════════════════════════ Database (Supabase REST) ═════════════════════════
@@ -102,6 +103,11 @@ def upd(table, match, data):
 
 def rm(table, match):
     return _rest("DELETE", table, {k: f"eq.{_fv(v)}" for k, v in match.items()}, strict=True)
+
+
+def rpc(function, payload):
+    """Call a PostgreSQL function through Supabase PostgREST."""
+    return _rest("POST", f"rpc/{function}", body=payload, strict=True)
 
 
 def claim(oid, from_status, to_status, **data):
@@ -260,10 +266,22 @@ def admin_ids():
 
 
 def K(*rows):
+    """Build an inline keyboard with alternating blue and default buttons."""
     kb = types.InlineKeyboardMarkup()
+    index = 0
     for r in rows:
-        kb.row(*[types.InlineKeyboardButton(t, url=d) if d.startswith(("http", "tg:"))
-                 else types.InlineKeyboardButton(t, callback_data=d) for t, d in r])
+        buttons = []
+        for t, d in r:
+            # Telegram supports primary (blue); omitting style keeps its default look.
+            style = {"style": "primary"} if index % 2 == 0 else {}
+            if d.startswith(("http", "tg:")):
+                btn = types.InlineKeyboardButton(t, url=d, **style)
+            else:
+                btn = types.InlineKeyboardButton(t, callback_data=d, **style)
+            buttons.append(btn)
+            index += 1
+        if buttons:
+            kb.row(*buttons)
     return kb
 
 
@@ -355,9 +373,61 @@ def visible_plans(plans):
     return [p for p in plans if p.get("category_id") not in hidden]
 
 
-def plan_line(uid, p):
+def _as_utc(value):
+    try:
+        d = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if d.tzinfo is None: d = d.replace(tzinfo=timezone.utc)
+        return d.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def local_stamp(value):
+    d = _as_utc(value)
+    return d.astimezone(TEHRAN).strftime("%Y-%m-%d %H:%M") if d else "-"
+
+
+def active_discount(uid):
+    """Return the newest still-valid coupon redeemed by this user, if any."""
+    cached = DISC_CACHE.get(uid)
+    if cached and time.time() - cached[1] < 15:
+        return cached[0]
+    result = None
+    redemptions = sel("discount_redemptions", user_id=uid, order="id.desc", limit=50)
+    if redemptions:
+        codes = sel("discount_codes", active=True, order="id.desc", limit=1000)
+        by_id = {c["id"]: c for c in codes}
+        now = now_utc()
+        for r in redemptions:
+            c = by_id.get(r.get("code_id"))
+            if not c: continue
+            start, end = _as_utc(c.get("starts_at")), _as_utc(c.get("expires_at"))
+            if (start is None or start <= now) and (end is None or now < end):
+                result = c
+                break
+    DISC_CACHE[uid] = (result, time.time())
+    return result
+
+
+def discounted_amount(price, discount):
+    price = int(price or 0)
+    if not discount: return price
+    pct = max(0, min(100, int(discount.get("percent") or 0)))
+    return max(0, (price * (100 - pct) + 50) // 100)
+
+
+def price_html(uid, price, discount=_NS):
+    if discount is _NS: discount = active_discount(uid)
+    final = discounted_amount(price, discount)
+    if discount and final != int(price or 0):
+        pct = int(discount.get("percent") or 0)
+        return f"<s>{money(price)}</s> <b>{money(final)}</b> <i>({pct}% off)</i>"
+    return money(final)
+
+
+def plan_line(uid, p, discount=_NS):
     return (f"📦 <b>{esc(p['name'])}</b>\n   📊 {traffic(uid, p)}  •  ⏳ {dur(uid, p)}"
-            f"  •  💵 {money(p['price'])} {x(uid, 'تومان', 'T')}")
+            f"  •  💵 {price_html(uid, p['price'], discount)} {x(uid, 'تومان', 'T')}")
 
 
 def days_left(uid, o):
@@ -383,7 +453,7 @@ def not_joined(uid):
 
 def ask_phone(uid):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-    kb.add(types.KeyboardButton(x(uid, "📱 اشتراک‌گذاری شماره", "📱 Share my phone"), request_contact=True))
+    kb.add(types.KeyboardButton(x(uid, "📱 اشتراک‌گذاری شماره", "📱 Share my phone"), request_contact=True, style="primary"))
     send(uid, x(uid, "📱 <b>فروشنده عزیز</b>، برای فعال شدن دسترسی باید شماره‌ات را با دکمه زیر به اشتراک بگذاری.",
                 "📱 <b>Seller</b>, you must share your phone number with the button below to activate your access."), kb)
 
@@ -408,11 +478,34 @@ def passes(uid, call=None):
     return True
 
 
+def test_config_count():
+    return len(sel_all("test_configs", "id"))
+
+
+def send_test_config(uid, cfg):
+    """Deliver a one-time test config without creating a paid order."""
+    if len(cfg) > 2500:
+        f = io.BytesIO(cfg.encode("utf-8")); f.name = "test-config.txt"
+        bot.send_document(uid, f, caption=x(uid, "🎁 کانفیگ تست شما", "🎁 Your test config"))
+    else:
+        send(uid, x(uid, "🎁 <b>کانفیگ تست شما</b> (برای کپی لمس کنید):\n<code>{c}</code>",
+                    "🎁 <b>Your test config</b> (tap to copy):\n<code>{c}</code>").format(c=esc(cfg)))
+        q = qr_png(cfg)
+        if q: bot.send_photo(uid, q, caption="QR")
+
+
+def notify_test_stock_empty():
+    for aid in admin_ids():
+        send(aid, x(aid, "⚠️ <b>مخزن کانفیگ تست تمام شد.</b>\nکاربران دیگر نمی‌توانند کانفیگ تست دریافت کنند. برای شارژ، وارد پنل مدیریت ← مخزن کانفیگ تست شوید.",
+                    "⚠️ <b>Test config inventory is empty.</b>\nUsers can no longer receive test configs. Add more from Admin panel → Test config inventory."))
+
+
 # ═════════════════════════ Main panel ═════════════════════════
 def main_kb(uid):
     r = [[(x(uid, "🛒 خرید سرویس", "🛒 Buy service"), "buy"), (x(uid, "📦 اشتراک‌های من", "📦 My subscriptions"), "subs")],
          [(x(uid, "💰 تعرفه‌ها", "💰 Tariffs"), "tar"), (x(uid, "👤 حساب کاربری", "👤 My account"), "acc")],
          [(x(uid, "🆘 پشتیبانی", "🆘 Support"), "sup"), (x(uid, "📚 آموزش اتصال", "📚 Guide"), "gd")],
+         [(x(uid, "🎁 کانفیگ تست", "🎁 Test config"), "trial"), (x(uid, "🏷 کد تخفیف", "🏷 Discount code"), "discount")],
          [(x(uid, "🌐 زبان / Language", "🌐 Language / زبان"), "lang")]]
     if is_staff(uid): r.append([(x(uid, "🛠 پنل مدیریت", "🛠 Admin panel"), "a:open")])
     r.append([(x(uid, "🔽 بستن پنل", "🔽 Close panel"), "p:close")])
@@ -520,22 +613,41 @@ def route(call, uid, d):
         if st and st.get("oid"):
             claim(st["oid"], "waiting_receipt", "cancelled")
         return show_main(uid, call)
+    if d == "discount":
+        st_set(uid, {"s": "coupon"})
+        return ui(uid, x(uid, "🏷 کد تخفیف را بفرست:", "🏷 Send your discount code:"), K(back_row(uid)), call)
+    if d == "trial":
+        result = rpc("claim_test_config", {"p_user_id": uid})
+        result = result[0] if isinstance(result, list) and result else (result if isinstance(result, dict) else {})
+        if result.get("already_claimed"):
+            return ui(uid, x(uid, "ℹ️ شما قبلاً کانفیگ تست خود را دریافت کرده‌اید. هر کاربر فقط یک‌بار می‌تواند کانفیگ تست بگیرد.",
+                             "ℹ️ You have already received your test config. Each user can claim only one."), K(back_row(uid)), call)
+        cfg = result.get("config")
+        if not cfg:
+            return ui(uid, x(uid, "📭 مخزن کانفیگ تست فعلاً خالی است. لطفاً بعداً مراجعه کنید.",
+                             "📭 The test config inventory is currently empty. Please check back later."), K(back_row(uid)), call)
+        ui(uid, x(uid, "✅ کانفیگ تست با موفقیت برای شما رزرو و ارسال شد.", "✅ Your test config has been claimed and sent."), K(back_row(uid)), call)
+        send_test_config(uid, cfg)
+        if int(result.get("remaining") or 0) == 0:
+            notify_test_stock_empty()
+        return
 
     # ── tariffs / buy ──
     if d == "tar":
         plans = sel("plans", active=True, order="price.asc")
         txt = x(uid, "💰 <b>تعرفه سرویس‌ها</b>\n\n", "💰 <b>Service tariffs</b>\n\n")
         plans = visible_plans(plans)
+        discount = active_discount(uid)
         cmap = {c["id"]: c["name"] for c in sel("categories", active=True, order="id.asc")}
         if not plans:
             txt += x(uid, "هنوز سرویسی ثبت نشده.", "No plans yet.")
         elif not any(pl.get("category_id") in cmap for pl in plans):
-            txt += "\n\n".join(plan_line(uid, pl) for pl in plans)
+            txt += "\n\n".join(plan_line(uid, pl, discount) for pl in plans)
         else:
             blocks = []
             for cid, name in list(cmap.items()) + [(None, x(uid, "سایر", "Other"))]:
                 grp = [pl for pl in plans if (pl.get("category_id") if pl.get("category_id") in cmap else None) == cid]
-                if grp: blocks.append(f"📁 <b>{esc(name)}</b>\n\n" + "\n\n".join(plan_line(uid, pl) for pl in grp))
+                if grp: blocks.append(f"📁 <b>{esc(name)}</b>\n\n" + "\n\n".join(plan_line(uid, pl, discount) for pl in grp))
             txt += "\n\n━━━━━━━━━━\n\n".join(blocks)
         return ui(uid, txt, K([(x(uid, "🛒 خرید", "🛒 Buy"), "buy")], back_row(uid)), call)
     if d == "buy" or p[0] in ("b", "pay", "bc"):
@@ -546,19 +658,34 @@ def route(call, uid, d):
         if not plans:
             return ui(uid, x(uid, "هنوز سرویسی ثبت نشده.", "No plans yet."), K(back_row(uid)), call)
         cats = [c for c in sel("categories", active=True, order="id.asc") if any(pl.get("category_id") == c["id"] for pl in plans)]
-        pbtn = lambda pl: [(f"{pl['name']} • {money(pl['price'])}", f"b:{pl['id']}")]
+        discount = active_discount(uid)
+        pct_label = f" 🏷{int(discount['percent'])}%" if discount else ""
+        def pbtn(pl):
+            amount = discounted_amount(pl["price"], discount)
+            return [(f"{pl['name']} • {money(amount)}{pct_label}", f"b:{pl['id']}")]
         if p[0] == "bc":
             cid = int(p[1])
             cat = next((c for c in cats if c["id"] == cid), None)
             if not cat: return ui(uid, x(uid, "این دسته در دسترس نیست.", "This category is unavailable."), K(back_row(uid, "buy")), call)
-            rows = [pbtn(pl) for pl in plans if pl.get("category_id") == cid] + [back_row(uid, "buy")]
-            return ui(uid, f"📁 <b>{esc(cat['name'])}</b>\n" + x(uid, "سرویس مورد نظرت را انتخاب کن:", "Choose your service:"), K(*rows), call)
+            group = [pl for pl in plans if pl.get("category_id") == cid]
+            rows = [pbtn(pl) for pl in group] + [back_row(uid, "buy")]
+            price_text = "\n\n".join(plan_line(uid, pl, discount) for pl in group)
+            return ui(uid, f"📁 <b>{esc(cat['name'])}</b>\n\n{price_text}\n\n" + x(uid, "سرویس مورد نظرت را انتخاب کن:", "Choose your service:"), K(*rows), call)
         if cats:
             rows = [[(f"📁 {c['name']}", f"bc:{c['id']}")] for c in cats]
             rows += [pbtn(pl) for pl in plans if not pl.get("category_id")] + [back_row(uid)]
-            return ui(uid, x(uid, "🛒 دسته‌بندی مورد نظرت را انتخاب کن:", "🛒 Choose a category:"), K(*rows), call)
+            all_prices = []
+            for cat in cats:
+                group = [pl for pl in plans if pl.get("category_id") == cat["id"]]
+                if group: all_prices.append(f"📁 <b>{esc(cat['name'])}</b>\n" + "\n".join(plan_line(uid, pl, discount) for pl in group))
+            other = [pl for pl in plans if not pl.get("category_id")]
+            if other: all_prices.append(x(uid, "📁 <b>سایر سرویس‌ها</b>", "📁 <b>Other services</b>") + "\n" + "\n".join(plan_line(uid, pl, discount) for pl in other))
+            intro = x(uid, "🛒 دسته‌بندی مورد نظرت را انتخاب کن:", "🛒 Choose a category:")
+            txt = intro + ("\n\n" + "\n\n".join(all_prices) if all_prices else "")
+            return ui(uid, txt, K(*rows), call)
         rows = [pbtn(pl) for pl in plans] + [back_row(uid)]
-        return ui(uid, x(uid, "🛒 سرویس مورد نظرت را انتخاب کن:", "🛒 Choose your service:"), K(*rows), call)
+        price_text = "\n\n".join(plan_line(uid, pl, discount) for pl in plans)
+        return ui(uid, x(uid, "🛒 سرویس مورد نظرت را انتخاب کن:", "🛒 Choose your service:") + "\n\n" + price_text, K(*rows), call)
     if p[0] == "b":
         pl = sel("plans", id=int(p[1]), active=True)
         if not pl: return
@@ -567,7 +694,9 @@ def route(call, uid, d):
         txt = plan_line(uid, pl) + "\n\n"
         if card:
             txt += x(uid, "💳 <b>اطلاعات پرداخت</b>\nمبلغ را به کارت زیر واریز کن:\n\n", "💳 <b>Payment</b>\nTransfer the amount to this card:\n\n")
-            txt += f"<code>{esc(card)}</code>\n👤 {esc(holder)}\n💵 <b>{money(pl['price'])}</b> {x(uid, 'تومان', 'T')}\n\n"
+            disc = active_discount(uid)
+            final_price = discounted_amount(pl["price"], disc)
+            txt += f"<code>{esc(card)}</code>\n👤 {esc(holder)}\n💵 <b>{money(final_price)}</b> {x(uid, 'تومان', 'T')}\n\n"
             txt += x(uid, "پس از پرداخت روی «ارسال رسید» بزن و عکس رسید را بفرست.", "After paying tap “Send receipt” and upload the receipt photo.")
         else:
             txt += x(uid, "⚠️ شماره کارت هنوز تنظیم نشده؛ با پشتیبانی تماس بگیر.", "⚠️ Card not set yet; contact support.")
@@ -578,8 +707,13 @@ def route(call, uid, d):
         if not pl: return
         pl = pl[0]
         upd("orders", {"user_id": uid, "status": "waiting_receipt"}, {"status": "cancelled"})
+        disc = active_discount(uid)
+        final_price = discounted_amount(pl["price"], disc)
         o = ins("orders", {"user_id": uid, "plan_id": pl["id"], "plan_name": pl["name"], "traffic_gb": pl["traffic_gb"],
-                           "days": pl["days"], "price": pl["price"], "status": "waiting_receipt"})
+                           "days": pl["days"], "price": final_price, "original_price": int(pl["price"]),
+                           "discount_code_id": disc.get("id") if disc else None,
+                           "discount_percent": int(disc.get("percent") or 0) if disc else 0,
+                           "status": "waiting_receipt"})
         st_set(uid, {"s": "receipt", "oid": o["id"]})
         return ui(uid, x(uid, f"📸 سفارش <b>#{o['id']}</b>\nعکس رسید پرداخت را همین‌جا بفرست (یا کد پیگیری را بنویس).",
                          f"📸 Order <b>#{o['id']}</b>\nSend the payment receipt photo here (or type the reference code)."),
@@ -660,8 +794,11 @@ def get_order(oid):
 def order_text(uid, o, u):
     t = x(uid, "🧾 <b>سفارش #{id}</b>  {st}\n👤 {n} {un} <code>{uid}</code>\n📦 {p} • {tr}\n💵 {pr} تومان\n🕒 {t}",
           "🧾 <b>Order #{id}</b>  {st}\n👤 {n} {un} <code>{uid}</code>\n📦 {p} • {tr}\n💵 {pr} T\n🕒 {t}")
+    price_text = money(o["price"])
+    if int(o.get("discount_percent") or 0) and o.get("original_price") is not None:
+        price_text = f"<s>{money(o['original_price'])}</s> <b>{money(o['price'])}</b> ({int(o['discount_percent'])}% off)"
     t = t.format(id=o["id"], st=stl(uid, o["status"]), n=esc(u.get("name")), un="@" + u["username"] if u.get("username") else "",
-                 uid=o["user_id"], p=esc(o["plan_name"]), tr=traffic(uid, o), pr=money(o["price"]), t=fdate(o["created_at"]))
+                 uid=o["user_id"], p=esc(o["plan_name"]), tr=traffic(uid, o), pr=price_text, t=fdate(o["created_at"]))
     if o.get("receipt_text"): t += "\n📝 " + esc(o["receipt_text"][:300])
     return t
 
@@ -783,6 +920,7 @@ def admin_kb(uid):
              [(x(uid, "📦 مدیریت سرویس‌ها", "📦 Plans"), "a:plans"), (x(uid, "💳 شماره کارت", "💳 Card"), "a:card")],
              [(x(uid, "📢 کانال اجباری", "📢 Forced channels"), "a:ch"), (x(uid, "👥 کاربران", "👥 Users"), "a:users")],
              [(x(uid, "📣 پیام همگانی", "📣 Broadcast"), "a:bc"), (x(uid, "⚙️ تنظیمات", "⚙️ Settings"), "a:set")],
+             [(x(uid, "🎁 مخزن کانفیگ تست", "🎁 Test config inventory"), "a:test"), (x(uid, "🏷 کدهای تخفیف", "🏷 Discount codes"), "a:discounts")],
              [(x(uid, "🟢 فروشگاه: باز", "🟢 Shop: open") if shop else x(uid, "🔴 فروشگاه: بسته", "🔴 Shop: closed"), "a:shop")]]
         if is_owner(uid): r.append([(x(uid, "👮 ادمین‌ها و فروشنده‌ها", "👮 Admins & sellers"), "a:staff")])
     r.append([(x(uid, "🔼 بستن پنل مدیریت", "🔼 Collapse"), "a:close"), (x(uid, "🏠 منوی اصلی", "🏠 Main"), "p:main")])
@@ -806,6 +944,40 @@ def admin_route(call, uid, p):
         return ui(uid, x(uid, "⏳ <b>سفارش‌های در انتظار</b>\n⏳ = رسید بررسی نشده | 💳 = منتظر کانفیگ", "⏳ <b>Pending orders</b>\n⏳ = receipt to review | 💳 = waiting config"), K(*b), call)
 
     if not is_admin(uid): return   # everything below: admin/owner only
+    if a == "test":
+        count = test_config_count()
+        txt = x(uid, f"🎁 <b>مخزن کانفیگ تست</b>\n\n📦 تعداد کانفیگ‌های باقی‌مانده: <b>{count}</b>\nهر کاربر فقط یک کانفیگ دریافت می‌کند و کانفیگ بعد از تخصیص از مخزن حذف می‌شود.",
+                f"🎁 <b>Test config inventory</b>\n\n📦 Remaining configs: <b>{count}</b>\nEach user can claim one config; a config is removed as soon as it is assigned.")
+        return ui(uid, txt, K([(x(uid, "➕ افزودن کانفیگ تست", "➕ Add test configs"), "a:ta")], [(x(uid, "🔄 بروزرسانی موجودی", "🔄 Refresh stock"), "a:test")], back_row(uid, "a:main")), call)
+    if a == "ta":
+        st_set(uid, {"s": "test_add"})
+        return ui(uid, x(uid, "➕ کانفیگ‌ها را به‌صورت متن بفرست. لینک‌ها را هرکدام در یک خط قرار بده؛ اگر کانفیگ چندخطی/JSON داری، آن را کامل بفرست و بین کانفیگ‌های جداگانه یک خط --- قرار بده.",
+                         "➕ Send configs as text. Put each config link on its own line. For a multi-line/JSON config, send the complete block and separate different configs with a line containing --- ."), K(back_row(uid, "a:test")), call)
+    if a == "discounts":
+        codes = sel("discount_codes", order="id.desc", limit=30)
+        txt = x(uid, "🏷 <b>کدهای تخفیف</b>\n\n", "🏷 <b>Discount codes</b>\n\n")
+        buttons = []
+        if codes:
+            for c in codes:
+                used = len(sel("discount_redemptions", code_id=c["id"], select="id"))
+                expiry = local_stamp(c.get("expires_at"))
+                is_valid = c.get("active") and (_as_utc(c.get("expires_at")) is None or now_utc() < _as_utc(c.get("expires_at")))
+                status = x(uid, "فعال", "Active") if is_valid else x(uid, "غیرفعال/منقضی", "Inactive/expired")
+                txt += f"• <code>{esc(c['code'])}</code> — {int(c['percent'])}% — {status}\n  ⏳ {esc(expiry)} | 👥 {used} {x(uid, 'استفاده', 'uses')}\n"
+                if c.get("active"):
+                    buttons.append([(f"⛔ {c['code'][:18]}", f"a:doff:{c['id']}")])
+        else:
+            txt += x(uid, "هنوز کدی ساخته نشده است.", "No discount codes created yet.")
+        buttons += [[(x(uid, "➕ ساخت کد تخفیف", "➕ Create discount code"), "a:dadd")], back_row(uid, "a:main")]
+        return ui(uid, txt, K(*buttons), call)
+    if a == "dadd":
+        st_set(uid, {"s": "discount_add"})
+        return ui(uid, x(uid, "🏷 در یک پیام بفرست:\n<code>CODE | درصد تخفیف | مدت اعتبار به روز</code>\nمثال: <code>loopvpn231 | 20 | 4</code>\nکد برای همه کاربران قابل استفاده است و هر کاربر فقط یک‌بار می‌تواند همان کد را ثبت کند.",
+                         "🏷 Send in one message:\n<code>CODE | discount percent | validity days</code>\nExample: <code>loopvpn231 | 20 | 4</code>\nAll users can redeem it, but each user can redeem the same code only once."), K(back_row(uid, "a:discounts")), call)
+    if a == "doff":
+        upd("discount_codes", {"id": int(p[2])}, {"active": False})
+        DISC_CACHE.clear()
+        return admin_route(call, uid, ["a", "discounts"])
     if a == "shop":
         ss("shop_open", "0" if gs("shop_open", "1") == "1" else "1")
         return ui(uid, x(uid, "🛠 <b>پنل مدیریت</b>", "🛠 <b>Admin panel</b>"), admin_kb(uid), call)
@@ -1000,6 +1172,36 @@ def h_msg(m):
     s = st["s"]
     if not u.get("lang") or not passes(uid): return
     try:
+        if s == "coupon":
+            if not txt: return send(uid, x(uid, "⚠️ کد تخفیف را به‌صورت متن بفرست.", "⚠️ Send the discount code as text."))
+            code = txt.strip().upper()
+            found = sel("discount_codes", code=code, active=True)
+            if not found:
+                st_clear(uid)
+                return send(uid, x(uid, "❌ کد تخفیف معتبر یا فعالی پیدا نشد.", "❌ No valid active discount code was found."), K(back_row(uid)))
+            c = found[0]
+            start, end = _as_utc(c.get("starts_at")), _as_utc(c.get("expires_at"))
+            now = now_utc()
+            if (start and now < start) or (end and now >= end):
+                st_clear(uid)
+                return send(uid, x(uid, "⏰ اعتبار این کد تخفیف به پایان رسیده یا هنوز شروع نشده است.", "⏰ This discount code is expired or not active yet."), K(back_row(uid)))
+            if sel("discount_redemptions", user_id=uid, code_id=c["id"]):
+                st_clear(uid)
+                return send(uid, x(uid, "⚠️ شما قبلاً از این کد استفاده کرده‌اید. هر کد برای هر کاربر فقط یک‌بار قابل استفاده است.",
+                                   "⚠️ You have already used this code. Each user can redeem a code only once."), K(back_row(uid)))
+            try:
+                ins("discount_redemptions", {"user_id": uid, "code_id": c["id"]})
+            except DBError:
+                # The unique (user_id, code_id) index also protects simultaneous attempts.
+                if sel("discount_redemptions", user_id=uid, code_id=c["id"]):
+                    st_clear(uid)
+                    return send(uid, x(uid, "⚠️ این کد قبلاً توسط شما استفاده شده است.", "⚠️ You have already redeemed this code."), K(back_row(uid)))
+                raise
+            DISC_CACHE.pop(uid, None)
+            st_clear(uid)
+            until = local_stamp(c.get("expires_at"))
+            return send(uid, x(uid, f"✅ کد <code>{esc(code)}</code> فعال شد.\n🏷 تخفیف: <b>{int(c['percent'])}%</b>\n⏳ اعتبار تا: <b>{esc(until)}</b>\nاین تخفیف روی قیمت همه سرویس‌ها اعمال می‌شود.",
+                               f"✅ Code <code>{esc(code)}</code> activated.\n🏷 Discount: <b>{int(c['percent'])}%</b>\n⏳ Valid until: <b>{esc(until)}</b>\nThis discount applies to all services."), K(back_row(uid)))
         if s == "receipt":
             if m.photo: data = {"receipt_type": "photo", "receipt_file_id": m.photo[-1].file_id}
             elif m.document: data = {"receipt_type": "document", "receipt_file_id": m.document.file_id}
@@ -1043,6 +1245,46 @@ def h_msg(m):
                 except Exception: pass
             return send(uid, "✅")
         if not is_admin(uid): return
+        if s == "test_add":
+            if not txt: return send(uid, x(uid, "⚠️ کانفیگ‌ها باید به‌صورت متن ارسال شوند.", "⚠️ Configs must be sent as text."))
+            if re.search(r"\n\s*-{3,}\s*\n", txt):
+                configs = [part.strip() for part in re.split(r"\n\s*-{3,}\s*\n", txt) if part.strip()]
+            else:
+                lines = [line.strip() for line in txt.splitlines() if line.strip()]
+                # A list of URI-style configs can be submitted one per line;
+                # otherwise preserve the whole message as one multi-line config.
+                if len(lines) > 1 and all(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", line) for line in lines):
+                    configs = lines
+                else:
+                    configs = [txt.strip()] if txt.strip() else []
+            if not configs: return send(uid, x(uid, "⚠️ کانفیگ معتبری پیدا نشد.", "⚠️ No configs found."))
+            added = 0
+            for config in configs:
+                ins("test_configs", {"config": config, "created_by": uid})
+                added += 1
+            st_clear(uid)
+            total = test_config_count()
+            return send(uid, x(uid, f"✅ {added} کانفیگ به مخزن اضافه شد.\n📦 موجودی فعلی: {total}",
+                               f"✅ Added {added} configs to the inventory.\n📦 Current stock: {total}"), K(back_row(uid, "a:test")))
+        if s == "discount_add":
+            parts = [i.strip() for i in txt.split("|")]
+            if len(parts) != 3: raise ValueError("فرمت: CODE | درصد | روز")
+            code = parts[0].upper()
+            percent, days = int(dig(parts[1])), int(dig(parts[2]))
+            if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code): raise ValueError("کد باید ۳ تا ۳۲ حرف/عدد یا _ و - باشد")
+            if not 1 <= percent <= 100: raise ValueError("درصد تخفیف باید بین ۱ تا ۱۰۰ باشد")
+            if not 1 <= days <= 3650: raise ValueError("مدت اعتبار باید بین ۱ تا ۳۶۵۰ روز باشد")
+            if sel("discount_codes", code=code):
+                st_clear(uid)
+                return send(uid, x(uid, "⚠️ این کد قبلاً ساخته شده است؛ یک کد متفاوت انتخاب کن.", "⚠️ This code already exists; choose a different code."), K(back_row(uid, "a:discounts")))
+            start = now_utc()
+            end = start + timedelta(days=days)
+            ins("discount_codes", {"code": code, "percent": percent, "duration_days": days,
+                                    "starts_at": start.isoformat(), "expires_at": end.isoformat(),
+                                    "active": True, "created_by": uid})
+            st_clear(uid)
+            return send(uid, x(uid, f"✅ کد تخفیف <code>{esc(code)}</code> ساخته شد.\n🏷 {percent}% تخفیف\n⏳ اعتبار: {days} روز", 
+                               f"✅ Discount code <code>{esc(code)}</code> created.\n🏷 {percent}% off\n⏳ Validity: {days} days"), K(back_row(uid, "a:discounts")))
         if s in ("addplan", "editplan"):
             n, g, d, pr = [i.strip() for i in txt.split("|")]
             row = {"name": n, "traffic_gb": num(g), "days": num(d), "price": int(dig(pr))}
